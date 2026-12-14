@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ember Banner — Turn-Based Tactics</title>
+<style>
+  html,body{margin:0;padding:0;background:#14100d;height:100%;overflow:hidden}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100vh}
+  canvas{box-shadow:0 18px 60px rgba(0,0,0,.65);border-radius:10px;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* Ember Banner — an original turn-based tactics game.
+   Grid battle, move + attack ranges, terrain cover, enemy AI,
+   three chapters that auto-advance when the enemy force falls. */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+const COLS = 10, ROWS = 7, TILE = 76;
+const OX = 36, OY = 118;               // board origin
+const SIDE_X = OX + COLS * TILE + 24;  // sidebar x
+
+const TERRAIN = {
+  '.': { name:'Plain',  def:0, move:1, fill:'#8fae5a', dark:'#7d9c4c' },
+  'F': { name:'Forest', def:2, move:2, fill:'#4e7d3a', dark:'#40682e' },
+  'H': { name:'Hill',   def:1, move:2, fill:'#b09a63', dark:'#9c8652' },
+  '~': { name:'River',  def:0, move:99, fill:'#3f7fae', dark:'#356d96' },
+  'T': { name:'Fort',   def:3, move:1, fill:'#9a8f7d', dark:'#857a67' },
+};
+const CHAPTERS = [
+  { name:'CHAPTER 1 · EMBER FORD', goal:'Rout the Ashen raiders!',
+    map:['....F...H.','..F...~~..','.H..F.~~.T','....F.~~..','..F...~~F.','.H....~~..','....F...H.'] },
+  { name:'CHAPTER 2 · THE PINE AMBUSH', goal:'Break the ambush in the pines!',
+    map:['F.F...F.F.','.F..H...F.','..F.F.F...','H...T...H.','...F.F.F..','.F...H..F.','F.F...F.F.'] },
+  { name:'CHAPTER 3 · BANNERFALL KEEP', goal:'Take the keep. End the war!',
+    map:['..H....H..','.F..TT..F.','....TT....','F..F..F..F','....~~....','.H..~~..H.','..F....F..'] },
+];
+const CLASSES = {
+  Knight:{ hp:34, atk:10, def:4, move:4, range:1, glyph:'K', color:'#3b6fd4', weapon:'Ember Sword' },
+  Archer:{ hp:23, atk:9,  def:2, move:4, range:3, glyph:'A', color:'#2e9e5b', weapon:'Yew Longbow' },
+  Mage:  { hp:21, atk:12, def:1, move:3, range:2, glyph:'M', color:'#8b46c7', weapon:'Cinder Tome' },
+  Cleric:{ hp:24, atk:6,  def:2, move:4, range:2, glyph:'C', color:'#e0a81c', weapon:'Dawn Staff', heal:11 },
+  Lancer:{ hp:27, atk:11, def:3, move:6, range:1, glyph:'L', color:'#d4573b', weapon:'Banner Lance' },
+  Raider:{ hp:18, atk:7,  def:2, move:4, range:1, glyph:'R', color:'#7a2e2e', weapon:'Rust Axe' },
+  Stalker:{hp:15, atk:8,  def:1, move:5, range:2, glyph:'S', color:'#5b2e6e', weapon:'Thorn Bow' },
+  Brute: { hp:28, atk:10, def:3, move:3, range:1, glyph:'B', color:'#4a2020', weapon:'War Maul' },
+  Hexer: { hp:16, atk:9,  def:1, move:3, range:3, glyph:'X', color:'#243b6e', weapon:'Hex Rod' },
+};
+let seed = 20261214;
+function rnd(){ seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+
+let chapter = 0, turn = 1, phase = 'player'; // player | enemy | won | lost | clear
+let units = [], selected = null, reachable = new Map(), targets = [];
+let hover = null, log = [], banner = '', bannerT = 0, shake = 0;
+let floaters = [], particles = [], cursor = { x:1, y:3 };
+
+function mkUnit(cls, side, x, y, name){
+  const c = CLASSES[cls];
+  return { cls, side, x, y, name, hp:c.hp, maxhp:c.hp, atk:c.atk, def:c.def,
+           move:c.move, range:c.range, glyph:c.glyph, color:c.color,
+           weapon:c.weapon, heal:c.heal || 0, acted:false, moved:false, flash:0 };
+}
+function setupChapter(n){
+  chapter = n; turn = 1; phase = 'player'; selected = null; targets = [];
+  reachable = new Map(); log = [];
+  const heroes = [ ['Knight',1,3,'Ser Brann'], ['Archer',0,1,'Wren'], ['Mage',0,5,'Odessa'],
+                   ['Cleric',1,5,'Sister Maud'], ['Lancer',1,1,'Tomas'] ];
+  units = heroes.map(h => mkUnit(h[0], 'player', h[1], h[2], h[3]));
+  const foes = n === 0
+    ? [ ['Raider',8,2,'Raider'], ['Raider',8,4,'Raider'], ['Stalker',9,1,'Stalker'],
+        ['Raider',8,5,'Raider'], ['Hexer',9,5,'Hexer'], ['Brute',8,3,'Ghor the Brute'] ]
+    : n === 1
+    ? [ ['Stalker',8,0,'Stalker'], ['Stalker',8,6,'Stalker'], ['Raider',7,2,'Raider'],
+        ['Raider',7,4,'Raider'], ['Hexer',9,3,'Hexer'], ['Brute',8,3,'Ghor the Brute'],
+        ['Raider',9,1,'Raider'] ]
+    : [ ['Brute',5,2,'Keep Guard'], ['Brute',5,3,'Keep Guard'], ['Hexer',6,1,'Hexer'],
+        ['Hexer',6,5,'Hexer'], ['Stalker',8,0,'Stalker'], ['Stalker',8,6,'Stalker'],
+        ['Raider',7,3,'Captain Vex'] ];
+  for (const f of foes){
+    const u = mkUnit(f[0], 'enemy', f[1], f[2], f[3]);
+    u.hp = u.maxhp = Math.round(u.maxhp * (1 + n * 0.08));
+    if (n === 2) u.atk += 1;
+    units.push(u);
+  }
+  say(CHAPTERS[n].goal);
+  showBanner(CHAPTERS[n].name);
+}
+function say(t){ log.unshift(t); log = log.slice(0, 5); }
+function showBanner(t){ banner = t; bannerT = 150; }
+function tileAt(x, y){ return CHAPTERS[chapter].map[y][x]; }
+function unitAt(x, y){ return units.find(u => u.hp > 0 && u.x === x && u.y === y); }
+function dist(a, b){ return Math.abs(a.x - b.x) + Math.abs(a.y - b.y); }
+function alive(side){ return units.filter(u => u.side === side && u.hp > 0); }
+
+function computeReachable(u){
+  const seen = new Map(); seen.set(u.x + ',' + u.y, 0);
+  const q = [{ x:u.x, y:u.y, c:0 }];
+  while (q.length){
+    const cur = q.shift();
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx = cur.x + dx, ny = cur.y + dy;
+      if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+      const cost = TERRAIN[tileAt(nx, ny)].move;
+      if (cost > 50) continue;
+      const occ = unitAt(nx, ny);
+      if (occ && occ.side !== u.side) continue;
+      const nc = cur.c + cost, key = nx + ',' + ny;
+      if (nc <= u.move && (seen.get(key) === undefined || nc < seen.get(key))){
+        seen.set(key, nc); q.push({ x:nx, y:ny, c:nc });
+      }
+    }
+  }
+  for (const key of [...seen.keys()]){
+    const [x, y] = key.split(',').map(Number);
+    const occ = unitAt(x, y);
+    if (occ && occ !== u) seen.delete(key);
+  }
+  return seen;
+}
+function computeTargets(u){
+  const out = [];
+  for (const v of units){
+    if (v.hp <= 0 || v === u) continue;
+    const d = dist(u, v);
+    const minR = u.range >= 3 ? 2 : 1;
+    if (d >= minR && d <= u.range){
+      if (v.side !== u.side) out.push(v);
+      else if (u.heal && v.hp < v.maxhp) out.push(v);
+    }
+  }
+  return out;
+}
+function damageOf(att, def){
+  const terr = TERRAIN[tileAt(def.x, def.y)];
+  let dmg = Math.max(1, att.atk - def.def - terr.def);
+  if (tileAt(att.x, att.y) === 'H') dmg += 1;         // high ground
+  return dmg;
+}
+function hitChance(att, def){
+  let c = 88;
+  if (tileAt(def.x, def.y) === 'F') c -= 18;          // forest cover
+  if (tileAt(def.x, def.y) === 'T') c -= 12;          // fort walls
+  if (tileAt(att.x, att.y) === 'H') c += 8;
+  return Math.max(45, Math.min(98, c));
+}
+function burst(x, y, color, n){
+  for (let i = 0; i < n; i++)
+    particles.push({ x:OX + x*TILE + TILE/2, y:OY + y*TILE + TILE/2,
+      vx:(rnd()-0.5)*5, vy:(rnd()-0.7)*5, life:26 + rnd()*18, color });
+}
+function floater(x, y, text, color){
+  floaters.push({ x:OX + x*TILE + TILE/2, y:OY + y*TILE + 8, text, color, life:70 });
+}
+function strike(att, def, counter){
+  const chance = hitChance(att, def);
+  def.flash = 12; shake = Math.max(shake, 4);
+  if (rnd() * 100 < chance){
+    const dmg = counter ? Math.ceil(damageOf(att, def) / 2) : damageOf(att, def);
+    def.hp -= dmg;
+    floater(def.x, def.y, '-' + dmg, '#ffd34d');
+    burst(def.x, def.y, '#ffb03a', 16);
+    say(att.name + ' hits ' + def.name + ' for ' + dmg + (def.hp <= 0 ? ' — slain!' : ''));
+    if (def.hp <= 0){ burst(def.x, def.y, '#e8e2d4', 26); }
+  } else {
+    floater(def.x, def.y, 'MISS', '#cfd8e3');
+    say(att.name + ' misses ' + def.name + ' (' + chance + '% to hit)');
+  }
+  if (!counter && def.hp > 0 && dist(att, def) <= def.range && def.side !== att.side){
+    setTimeout(() => { if (def.hp > 0 && att.hp > 0) strike(def, att, true); checkEnd(); }, 420);
+  }
+  checkEnd();
+}
+function checkEnd(){
+  if (phase === 'won' || phase === 'lost' || phase === 'clear') return;
+  if (alive('enemy').length === 0){
+    if (chapter >= 2){ phase = 'won'; showBanner('VICTORY — THE BANNER STANDS!'); }
+    else { phase = 'clear'; showBanner('CHAPTER CLEAR!'); }
+    say('Enemy force routed!');
+  } else if (alive('player').length === 0){
+    phase = 'lost'; showBanner('DEFEAT — THE BANNER FALLS');
+  }
+}
+function selectUnit(u){
+  selected = u;
+  reachable = u && !u.moved ? computeReachable(u) : new Map();
+  targets = u ? computeTargets(u) : [];
+}
+function endPlayerTurn(){
+  if (phase !== 'player') return;
+  phase = 'enemy'; selected = null; targets = []; reachable = new Map();
+  showBanner('ENEMY TURN');
+  setTimeout(enemyTurn, 650);
+}
+function enemyTurn(){
+  const foes = alive('enemy');
+  let i = 0;
+  function step(){
+    if (phase !== 'enemy') return;
+    if (i >= foes.length){
+      turn++; phase = 'player';
+      for (const u of alive('player')){ u.acted = false; u.moved = false; }
+      showBanner('YOUR TURN · ROUND ' + turn);
+      say('Round ' + turn + ' — your move, Commander.');
+      return;
+    }
+    const e = foes[i++];
+    if (e.hp <= 0){ step(); return; }
+    aiAct(e);
+    checkEnd();
+    setTimeout(step, 520);
+  }
+  step();
+}
+function aiAct(e){
+  const prey = alive('player').sort((a, b) =>
+    (a.hp + dist(e, a) * 3) - (b.hp + dist(e, b) * 3))[0];
+  if (!prey) return;
+  let ts = computeTargets(e).filter(v => v.side === 'player');
+  if (!ts.length){
+    const reach = computeReachable(e);
+    let best = null, bestScore = 1e9;
+    for (const key of reach.keys()){
+      const [x, y] = key.split(',').map(Number);
+      const d = Math.abs(x - prey.x) + Math.abs(y - prey.y);
+      const cover = TERRAIN[tileAt(x, y)].def;
+      const score = d * 10 - cover * 3;
+      if (score < bestScore){ bestScore = score; best = { x, y }; }
+    }
+    if (best){ e.x = best.x; e.y = best.y; }
+    ts = computeTargets(e).filter(v => v.side === 'player');
+  }
+  if (ts.length){
+    const victim = ts.sort((a, b) => a.hp - b.hp)[0];
+    strike(e, victim, false);
+  }
+}
+/* ---------- drawing ---------- */
+function rr(x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function text(t, x, y, size, color, align, weight){
+  ctx.font = (weight || '700') + ' ' + size + 'px Georgia, serif';
+  ctx.textAlign = align || 'left'; ctx.fillStyle = color;
+  ctx.fillText(t, x, y);
+}
+function drawTile(x, y){
+  const t = tileAt(x, y), info = TERRAIN[t];
+  const px = OX + x * TILE, py = OY + y * TILE;
+  ctx.fillStyle = (x + y) % 2 ? info.fill : info.dark;
+  ctx.fillRect(px, py, TILE, TILE);
+  ctx.strokeStyle = 'rgba(20,16,10,.28)'; ctx.lineWidth = 1;
+  ctx.strokeRect(px + .5, py + .5, TILE - 1, TILE - 1);
+  const cx = px + TILE/2, cy = py + TILE/2;
+  if (t === 'F'){
+    for (const [dx, dy, s] of [[-16,8,20],[14,10,24],[0,-12,26]]){
+      ctx.fillStyle = '#2f5c24';
+      ctx.beginPath(); ctx.moveTo(cx+dx, cy+dy-s); ctx.lineTo(cx+dx-s*0.62, cy+dy+s*0.5);
+      ctx.lineTo(cx+dx+s*0.62, cy+dy+s*0.5); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#5a3d22'; ctx.fillRect(cx+dx-2, cy+dy+s*0.42, 4, 7);
+    }
+  } else if (t === 'H'){
+    ctx.fillStyle = '#8a744a';
+    ctx.beginPath(); ctx.moveTo(cx-26, cy+18); ctx.lineTo(cx, cy-20); ctx.lineTo(cx+26, cy+18);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#e9e2cf';
+    ctx.beginPath(); ctx.moveTo(cx-8, cy-9); ctx.lineTo(cx, cy-20); ctx.lineTo(cx+8, cy-9);
+    ctx.lineTo(cx+3, cy-5); ctx.lineTo(cx-3, cy-8); ctx.closePath(); ctx.fill();
+  } else if (t === '~'){
+    ctx.strokeStyle = 'rgba(220,240,255,.75)'; ctx.lineWidth = 3;
+    for (const dy of [-14, 2, 18]){
+      ctx.beginPath();
+      for (let i = 0; i <= 4; i++){
+        const wx = px + 8 + i * 15, wy = cy + dy + Math.sin(i * 1.7 + x) * 4;
+        i ? ctx.lineTo(wx, wy) : ctx.moveTo(wx, wy);
+      }
+      ctx.stroke();
+    }
+  } else if (t === 'T'){
+    ctx.fillStyle = '#6f6455'; ctx.fillRect(px+10, py+16, TILE-20, TILE-26);
+    ctx.fillStyle = '#857a67';
+    for (let i = 0; i < 4; i++) ctx.fillRect(px+10+i*15, py+8, 9, 12);
+    ctx.fillStyle = '#3a332a'; ctx.fillRect(cx-7, py+34, 14, TILE-44);
+    ctx.fillStyle = '#c73e2e';
+    ctx.beginPath(); ctx.moveTo(cx, py+8); ctx.lineTo(cx+16, py+13); ctx.lineTo(cx, py+18);
+    ctx.closePath(); ctx.fill();
+  } else {
+    ctx.fillStyle = 'rgba(255,255,240,.16)';
+    for (const [dx, dy] of [[-20,-14],[16,12],[-6,22],[22,-20]])
+      ctx.fillRect(cx+dx, cy+dy, 3, 7);
+  }
+}
+function drawUnit(u){
+  const px = OX + u.x * TILE, py = OY + u.y * TILE;
+  const cx = px + TILE/2, cy = py + TILE/2 + 2;
+  const done = u.side === 'player' && u.acted;
+  ctx.fillStyle = 'rgba(0,0,0,.30)';
+  ctx.beginPath(); ctx.ellipse(cx, py + TILE - 12, 24, 7, 0, 0, 7); ctx.fill();
+  // body: hooded cloak figure, original shapes
+  ctx.fillStyle = done ? '#6b6f66' : u.color;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 26);
+  ctx.quadraticCurveTo(cx + 19, cy - 8, cx + 15, cy + 20);
+  ctx.lineTo(cx - 15, cy + 20);
+  ctx.quadraticCurveTo(cx - 19, cy - 8, cx, cy - 26);
+  ctx.fill();
+  ctx.strokeStyle = u.side === 'player' ? '#ffe9a8' : '#2b0f0f'; ctx.lineWidth = 2.5; ctx.stroke();
+  // head + hood
+  ctx.fillStyle = '#f2c99a';
+  ctx.beginPath(); ctx.arc(cx, cy - 15, 10, 0, 7); ctx.fill();
+  ctx.strokeStyle = done ? '#55584f' : u.color; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.arc(cx, cy - 16, 11, Math.PI * 1.05, Math.PI * 1.95); ctx.stroke();
+  // eyes
+  ctx.fillStyle = '#241a12';
+  ctx.fillRect(cx - 5, cy - 16, 3, 3); ctx.fillRect(cx + 2, cy - 16, 3, 3);
+  // weapon by class
+  ctx.strokeStyle = '#e8e2d4'; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
+  ctx.beginPath();
+  if (u.cls === 'Archer' || u.cls === 'Stalker'){
+    ctx.arc(cx + 17, cy, 15, -1.2, 1.2); ctx.stroke();
+    ctx.strokeStyle = '#5a3d22'; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(cx + 22, cy - 14); ctx.lineTo(cx + 22, cy + 14); ctx.stroke();
+  } else if (u.cls === 'Mage' || u.cls === 'Hexer' || u.cls === 'Cleric'){
+    ctx.strokeStyle = '#5a3d22'; ctx.moveTo(cx + 16, cy + 18); ctx.lineTo(cx + 16, cy - 20); ctx.stroke();
+    ctx.fillStyle = u.cls === 'Cleric' ? '#ffd34d' : '#c792ff';
+    ctx.beginPath(); ctx.arc(cx + 16, cy - 24, 6, 0, 7); ctx.fill();
+  } else if (u.cls === 'Lancer'){
+    ctx.moveTo(cx + 18, cy + 20); ctx.lineTo(cx + 18, cy - 26); ctx.stroke();
+    ctx.fillStyle = '#c73e2e';
+    ctx.beginPath(); ctx.moveTo(cx + 18, cy - 26); ctx.lineTo(cx + 34, cy - 20);
+    ctx.lineTo(cx + 18, cy - 14); ctx.closePath(); ctx.fill();
+  } else {
+    ctx.moveTo(cx + 13, cy + 12); ctx.lineTo(cx + 26, cy - 14); ctx.stroke();
+    ctx.strokeStyle = '#c9a227'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(cx + 9, cy + 6); ctx.lineTo(cx + 17, cy + 12); ctx.stroke();
+  }
+  // shield for knight / brute
+  if (u.cls === 'Knight' || u.cls === 'Brute'){
+    ctx.fillStyle = u.side === 'player' ? '#2c4f8f' : '#571f1f';
+    rr(cx - 26, cy - 6, 15, 24, 4); ctx.fill();
+    ctx.strokeStyle = '#e8e2d4'; ctx.lineWidth = 1.6; ctx.stroke();
+  }
+  if (u.flash > 0){
+    ctx.fillStyle = 'rgba(255,80,60,' + (u.flash / 22) + ')';
+    ctx.beginPath(); ctx.arc(cx, cy - 2, 27, 0, 7); ctx.fill(); u.flash--;
+  }
+  // name + HP bar
+  text(u.name.split(' ').pop(), cx, py + 13, 12.5, '#fff8e6', 'center');
+  const bw = 52, bx = cx - bw/2, by = py + TILE - 10;
+  ctx.fillStyle = 'rgba(0,0,0,.55)'; rr(bx - 1, by - 1, bw + 2, 8, 3); ctx.fill();
+  const frac = Math.max(0, u.hp / u.maxhp);
+  ctx.fillStyle = frac > .5 ? '#57c84d' : frac > .25 ? '#e0a81c' : '#d43b2e';
+  if (frac > 0){ rr(bx, by, bw * frac, 6, 3); ctx.fill(); }
+  text(u.hp + '', cx, by + 5.5, 9, '#ffffff', 'center');
+}
+function draw(){
+  ctx.save();
+  if (shake > 0){ ctx.translate((rnd()-.5)*shake, (rnd()-.5)*shake); shake *= .82; if (shake < .4) shake = 0; }
+  // backdrop
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#2a1f16'); g.addColorStop(1, '#171008');
+  ctx.fillStyle = g; ctx.fillRect(-8, -8, W + 16, H + 16);
+  // header
+  text('EMBER BANNER', 36, 52, 40, '#ffd34d', 'left', '900');
+  text('TURN-BASED TACTICS · 5 HEROES · 3 CHAPTERS · TERRAIN COVER · ENEMY AI',
+       38, 80, 15, '#e8dcc0', 'left');
+  const chap = CHAPTERS[chapter];
+  ctx.fillStyle = '#3d2c1a'; rr(880, 22, 364, 62, 10); ctx.fill();
+  ctx.strokeStyle = '#c9a227'; ctx.lineWidth = 2; ctx.stroke();
+  text(chap.name, 1062, 48, 19, '#ffd34d', 'center', '900');
+  text('Round ' + turn + ' · ' + (phase === 'player' ? 'YOUR TURN' : phase === 'enemy' ? 'ENEMY TURN' : phase.toUpperCase()) +
+       ' · Foes left ' + alive('enemy').length, 1062, 72, 15, '#fff3d6', 'center');
+  // board frame
+  ctx.fillStyle = '#241a10'; rr(OX - 10, OY - 10, COLS*TILE + 20, ROWS*TILE + 20, 12); ctx.fill();
+  ctx.strokeStyle = '#c9a227'; ctx.lineWidth = 3; ctx.stroke();
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) drawTile(x, y);
+  // reachable + targets
+  if (selected && phase === 'player'){
+    for (const key of reachable.keys()){
+      const [x, y] = key.split(',').map(Number);
+      ctx.fillStyle = 'rgba(64,224,208,.48)';
+      ctx.fillRect(OX + x*TILE + 3, OY + y*TILE + 3, TILE - 6, TILE - 6);
+      ctx.strokeStyle = 'rgba(190,225,255,.9)'; ctx.lineWidth = 2;
+      ctx.strokeRect(OX + x*TILE + 3, OY + y*TILE + 3, TILE - 6, TILE - 6);
+    }
+    for (const v of targets){
+      const px = OX + v.x*TILE, py = OY + v.y*TILE;
+      ctx.strokeStyle = v.side === 'enemy' ? '#ff4632' : '#57c84d'; ctx.lineWidth = 4;
+      ctx.strokeRect(px + 4, py + 4, TILE - 8, TILE - 8);
+      ctx.fillStyle = v.side === 'enemy' ? '#ff4632' : '#57c84d';
+      ctx.beginPath(); ctx.moveTo(px + TILE/2 - 9, py + 2); ctx.lineTo(px + TILE/2 + 9, py + 2);
+      ctx.lineTo(px + TILE/2, py + 14); ctx.closePath(); ctx.fill();
+    }
+    const px = OX + selected.x*TILE, py = OY + selected.y*TILE;
+    ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = 4;
+    ctx.strokeRect(px + 2, py + 2, TILE - 4, TILE - 4);
+  }
+  if (hover && phase === 'player'){
+    ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 2;
+    ctx.strokeRect(OX + hover.x*TILE + 5, OY + hover.y*TILE + 5, TILE - 10, TILE - 10);
+  }
+  for (const u of units) if (u.hp > 0) drawUnit(u);
+  // particles + floaters
+  for (const p of particles){
+    ctx.globalAlpha = Math.max(0, p.life / 40); ctx.fillStyle = p.color;
+    ctx.fillRect(p.x, p.y, 4, 4); p.x += p.vx; p.y += p.vy; p.vy += .22; p.life--;
+  }
+  ctx.globalAlpha = 1; particles = particles.filter(p => p.life > 0);
+  for (const f of floaters){
+    ctx.globalAlpha = Math.min(1, f.life / 34);
+    text(f.text, f.x, f.y, 24, f.color, 'center', '900');
+    f.y -= .8; f.life--;
+  }
+  ctx.globalAlpha = 1; floaters = floaters.filter(f => f.life > 0);
+  drawSidebar();
+  // objective strip
+  ctx.fillStyle = 'rgba(20,14,8,.88)'; rr(OX - 10, OY + ROWS*TILE + 18, COLS*TILE + 20, 34, 8); ctx.fill();
+  text('OBJECTIVE: ' + chap.goal + '   ·   Forest +2 DEF & -18% hit · Hill +1 ATK · Fort +3 DEF · River blocks',
+       OX + COLS*TILE/2, OY + ROWS*TILE + 41, 15.5, '#ffe9a8', 'center');
+  // banner
+  if (bannerT > 0){
+    bannerT--;
+    const a = Math.min(1, bannerT / 34);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'rgba(24,14,6,.9)'; rr(W/2 - 360, 300, 720, 84, 14); ctx.fill();
+    ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = 3; ctx.stroke();
+    text(banner, W/2, 354, 36, '#ffd34d', 'center', '900');
+    ctx.globalAlpha = 1;
+  }
+  if (phase === 'won' || phase === 'lost' || phase === 'clear'){
+    ctx.fillStyle = 'rgba(10,6,3,.45)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#2a1c0e'; rr(W/2 - 330, 250, 660, 200, 16); ctx.fill();
+    ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = 3; ctx.stroke();
+    text(phase === 'won' ? 'VICTORY!' : phase === 'lost' ? 'DEFEAT' : 'CHAPTER CLEAR!',
+         W/2, 322, 52, phase === 'lost' ? '#ff7a66' : '#ffd34d', 'center', '900');
+    text(phase === 'won' ? 'The Ember Banner stands over Bannerfall Keep.'
+         : phase === 'lost' ? 'Your heroes have fallen. Rally and try again!'
+         : 'The enemy force is routed. The banner marches on!',
+         W/2, 362, 19, '#fff3d6', 'center');
+    ctx.fillStyle = '#c73e2e'; rr(W/2 - 150, 388, 300, 46, 10); ctx.fill();
+    text(phase === 'clear' ? 'NEXT CHAPTER ▸' : 'PLAY AGAIN ▸', W/2, 419, 21, '#ffffff', 'center', '900');
+  }
+  ctx.restore();
+  requestAnimationFrame(draw);
+}
+function drawSidebar(){
+  const x = SIDE_X, w = W - x - 28;
+  ctx.fillStyle = '#241a10'; rr(x, OY - 10, w, ROWS*TILE + 20, 12); ctx.fill();
+  ctx.strokeStyle = '#8a6d2f'; ctx.lineWidth = 2; ctx.stroke();
+  let y = OY + 22;
+  text('TURN ORDER', x + 16, y, 16, '#ffd34d'); y += 12;
+  const order = [...alive('player'), ...alive('enemy')];
+  for (const u of order.slice(0, 9)){
+    y += 25;
+    ctx.fillStyle = u === selected ? '#4a3517' : 'rgba(255,255,255,.05)';
+    rr(x + 10, y - 18, w - 20, 23, 6); ctx.fill();
+    ctx.fillStyle = u.color; ctx.beginPath(); ctx.arc(x + 26, y - 6, 8, 0, 7); ctx.fill();
+    text(u.glyph, x + 26, y - 1.5, 11, '#ffffff', 'center', '900');
+    text(u.name, x + 42, y, 14.5, u.side === 'player' ? '#fff3d6' : '#ffb3a3');
+    text(u.hp + '/' + u.maxhp, x + w - 16, y, 13.5, '#cfd8b8', 'right');
+    if (u.side === 'player' && u.acted) text('✓', x + w - 62, y, 14, '#57c84d', 'right', '900');
+  }
+  y += 38;
+  const focus = (hover && unitAt(hover.x, hover.y)) || selected;
+  if (focus){
+    ctx.fillStyle = '#31220f'; rr(x + 10, y - 20, w - 20, 128, 10); ctx.fill();
+    ctx.strokeStyle = focus.side === 'player' ? '#ffd34d' : '#ff7a66'; ctx.lineWidth = 2; ctx.stroke();
+    text(focus.name.toUpperCase(), x + 22, y + 6, 19, '#ffd34d', 'left', '900');
+    text(focus.cls + ' · ' + focus.weapon, x + 22, y + 28, 14.5, '#e8dcc0');
+    text('HP ' + focus.hp + '/' + focus.maxhp + '   ATK ' + focus.atk + '   DEF ' + focus.def,
+         x + 22, y + 52, 15.5, '#ffffff');
+    text('MOVE ' + focus.move + '   RANGE ' + focus.range + (focus.heal ? '   HEAL ' + focus.heal : ''),
+         x + 22, y + 74, 15.5, '#ffffff');
+    const terr = TERRAIN[tileAt(focus.x, focus.y)];
+    text('On ' + terr.name + (terr.def ? ' (+' + terr.def + ' DEF cover)' : ''),
+         x + 22, y + 96, 14.5, '#a8d08d');
+    y += 128;
+    if (selected && hover){
+      const v = unitAt(hover.x, hover.y);
+      if (v && targets.includes(v) && v.side === 'enemy'){
+        ctx.fillStyle = '#4a1710'; rr(x + 10, y - 8, w - 20, 44, 8); ctx.fill();
+        text('⚔ ' + damageOf(selected, v) + ' dmg · ' + hitChance(selected, v) + '% hit' +
+             (v.hp - damageOf(selected, v) <= 0 ? ' · LETHAL!' : ''),
+             x + w/2, y + 20, 17, '#ffd34d', 'center', '900');
+        y += 48;
+      }
+    }
+  } else {
+    text('Click a hero to see', x + 16, y + 8, 16, '#e8dcc0');
+    text('move + attack range.', x + 16, y + 32, 16, '#e8dcc0');
+    y += 96;
+  }
+  // battle log (only where it fits above the button)
+  const by = OY + ROWS*TILE - 44;
+  if (y + 52 < by){
+    text('BATTLE LOG', x + 16, y + 6, 14, '#c9a227'); y += 26;
+    for (const line of log.slice(0, 2)){
+      if (y > by - 8) break;
+      text('· ' + line, x + 16, y, 13, '#d8cdb2'); y += 19;
+    }
+  }
+  // end turn button
+  ctx.fillStyle = phase === 'player' ? '#c73e2e' : '#5a4a38';
+  rr(x + 10, by, w - 20, 46, 10); ctx.fill();
+  ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = 2; ctx.stroke();
+  text(phase === 'player' ? 'END TURN ▸' : 'ENEMY MOVING…', x + w/2, by + 30, 20, '#ffffff', 'center', '900');
+}
+/* ---------- input ---------- */
+function cellFromEvent(ev){
+  const r = cv.getBoundingClientRect();
+  const mx = (ev.clientX - r.left) * W / r.width;
+  const my = (ev.clientY - r.top) * H / r.height;
+  return { mx, my, x: Math.floor((mx - OX) / TILE), y: Math.floor((my - OY) / TILE) };
+}
+cv.addEventListener('mousemove', ev => {
+  const c = cellFromEvent(ev);
+  hover = (c.x >= 0 && c.y >= 0 && c.x < COLS && c.y < ROWS) ? { x:c.x, y:c.y } : null;
+});
+cv.addEventListener('click', ev => {
+  const c = cellFromEvent(ev);
+  if (phase === 'won' || phase === 'lost'){ setupChapter(0); return; }
+  if (phase === 'clear'){ setupChapter(chapter + 1); return; }
+  if (phase !== 'player') return;
+  const w = W - SIDE_X - 28, by = OY + ROWS*TILE - 44;
+  if (c.mx >= SIDE_X + 10 && c.mx <= SIDE_X + w - 10 && c.my >= by && c.my <= by + 46){
+    endPlayerTurn(); return;
+  }
+  if (c.x < 0 || c.y < 0 || c.x >= COLS || c.y >= ROWS) return;
+  cursor = { x:c.x, y:c.y };
+  const clicked = unitAt(c.x, c.y);
+  if (selected && clicked && targets.includes(clicked)){
+    if (clicked.side === 'player' && selected.heal){
+      clicked.hp = Math.min(clicked.maxhp, clicked.hp + selected.heal);
+      floater(clicked.x, clicked.y, '+' + selected.heal, '#57c84d');
+      say(selected.name + ' heals ' + clicked.name + ' +' + selected.heal);
+    } else {
+      strike(selected, clicked, false);
+    }
+    selected.acted = true; selectUnit(null); checkEnd(); return;
+  }
+  if (clicked && clicked.side === 'player' && !clicked.acted){ selectUnit(clicked); return; }
+  if (selected && !selected.moved && reachable.has(c.x + ',' + c.y)){
+    selected.x = c.x; selected.y = c.y; selected.moved = true;
+    burst(c.x, c.y, '#d8cdb2', 8);
+    selectUnit(selected);
+    if (!targets.length){ /* may still wait */ }
+    return;
+  }
+  if (selected && clicked === selected){
+    selected.acted = true; say(selected.name + ' waits.'); selectUnit(null); return;
+  }
+  selectUnit(null);
+});
+window.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' || ev.key === ' '){
+    if (phase === 'clear') setupChapter(chapter + 1);
+    else if (phase === 'won' || phase === 'lost') setupChapter(0);
+    else if (phase === 'player') endPlayerTurn();
+  }
+  if (ev.key === 'Escape') selectUnit(null);
+});
+/* ---------- screenshot scenes (real game states) ---------- */
+const scene = new URLSearchParams(location.search).get('scene');
+setupChapter(0);
+if (scene === 'cover'){
+  // mid-battle hero shot: knight advanced, archer aiming, brute targeted
+  const k = units[0]; k.x = 7; k.y = 3;
+  const a = units[1]; a.x = 5; a.y = 2;
+  const m = units[2]; m.x = 7; m.y = 5;
+  const l = units[4]; l.x = 5; l.y = 1;
+  const mid = units.filter(u => u.cls === 'Raider')[2]; mid.x = 7; mid.y = 4;
+  const brute = units.find(u => u.cls === 'Brute'); brute.hp = 19;
+  units.find(u => u.cls === 'Raider').hp = 12;
+  turn = 3; bannerT = 0;
+  selectUnit(k); hover = { x:brute.x, y:brute.y };
+  say('Ser Brann hits Ghor the Brute for 7');
+  say('Wren hits Raider for 6');
+  floater(brute.x, brute.y, '-7', '#ffd34d');
+} else if (scene === 'range'){
+  const a = units[1]; a.x = 5; a.y = 3;
+  const k = units[0]; k.x = 4; k.y = 4;
+  turn = 2; bannerT = 0;
+  selectUnit(a);
+  const foe = units.find(u => u.cls === 'Brute');
+  hover = { x:foe.x, y:foe.y };
+  say('Blue tiles: move range · Red: attack targets');
+} else if (scene === 'terrain'){
+  setupChapter(1);
+  const k = units[0]; k.x = 4; k.y = 3;         // on the fort
+  const a = units[1]; a.x = 1; a.y = 1;         // in forest cover
+  const m = units[2]; m.x = 4; m.y = 0;
+  turn = 4; bannerT = 0;
+  selectUnit(k); hover = { x:k.x, y:k.y };
+  say('Fort: +3 DEF · Forest: -18% to be hit');
+  say('Hill: +1 ATK high ground');
+} else if (scene === 'victory'){
+  setupChapter(2);
+  for (const u of units) if (u.side === 'enemy') u.hp = 0;
+  units[0].x = 5; units[0].y = 3; units[4].x = 5; units[4].y = 2;
+  units[1].x = 3; units[1].y = 4; units[2].x = 3; units[2].y = 5; units[3].x = 3; units[3].y = 3;
+  turn = 9; bannerT = 0; phase = 'won'; selectUnit(units[0]);
+  say('Captain Vex slain — the keep is ours!');
+}
+draw();
+</script>
+</body>
+</html>
